@@ -3486,12 +3486,20 @@ class HybridExtractor:
             elif child.type == "member_call_expression":
                 callee = self._get_php_method_call_name(child, source)
                 if callee:
-                    # Try qualified name first (for $this->method() within same class)
-                    qualified_callee = f"{current_class}.{callee}" if current_class else callee
-                    if qualified_callee in defined_names:
-                        call_graph.add_call(caller_name, qualified_callee)
+                    # Only qualify when receiver is $this (not $this->user->method())
+                    obj = child.child_by_field_name("object")
+                    obj_text = self._safe_decode(source[obj.start_byte:obj.end_byte]) if obj else ""
+                    is_this = obj_text == "$this"
+
+                    if is_this and current_class:
+                        # $this->method() - try qualified name first
+                        qualified_callee = f"{current_class}.{callee}"
+                        if qualified_callee in defined_names:
+                            call_graph.add_call(caller_name, qualified_callee)
+                        elif callee in defined_names:
+                            call_graph.add_call(caller_name, callee)
                     elif callee in defined_names:
-                        # Fallback to unqualified (cross-class or standalone)
+                        # External call or no class context
                         call_graph.add_call(caller_name, callee)
             # Recurse into all children
             self._extract_php_calls(child, caller_name, source, call_graph, defined_names, current_class)
