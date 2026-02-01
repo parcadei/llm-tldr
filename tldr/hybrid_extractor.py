@@ -3192,26 +3192,49 @@ class HybridExtractor:
 
     def _get_php_parser(self) -> Any:
         """Get or create PHP tree-sitter parser."""
+        if not TREE_SITTER_PHP_AVAILABLE:
+            raise RuntimeError("tree-sitter-php is not installed")
         if "php" not in self._ts_parsers:
+            import tree_sitter_php as ts_php  # Import here to avoid NameError
             parser = Parser()
-            parser.language = Language(tree_sitter_php.language_php())
+            parser.language = Language(ts_php.language_php())
             self._ts_parsers["php"] = parser
         return self._ts_parsers["php"]
 
-    def _collect_php_definitions(self, node, source: bytes) -> set[str]:
-        """Collect all defined function/method names in PHP code."""
+    def _collect_php_definitions(self, node, source: bytes, class_name: str = "") -> set[str]:
+        """Collect all defined function/method names in PHP code.
+
+        Returns both qualified (Class.method) and unqualified (method) names
+        to support matching calls like $this->method() and function().
+        """
         names: set[str] = set()
         for child in node.children:
             if child.type == "function_definition":
                 name_node = child.child_by_field_name("name")
                 if name_node:
-                    names.add(self._safe_decode(source[name_node.start_byte:name_node.end_byte]))
+                    func_name = self._safe_decode(source[name_node.start_byte:name_node.end_byte])
+                    names.add(func_name)  # Standalone functions use unqualified names
+            elif child.type in ("class_declaration", "interface_declaration", "trait_declaration"):
+                # Get class name and recurse with context
+                cls_name_node = None
+                for c in child.children:
+                    if c.type == "name":
+                        cls_name_node = c
+                        break
+                if cls_name_node:
+                    cls_name = self._safe_decode(source[cls_name_node.start_byte:cls_name_node.end_byte])
+                    names.update(self._collect_php_definitions(child, source, cls_name))
             elif child.type == "method_declaration":
                 name_node = child.child_by_field_name("name")
                 if name_node:
-                    names.add(self._safe_decode(source[name_node.start_byte:name_node.end_byte]))
-            # Recurse into class bodies, namespace bodies etc
-            names.update(self._collect_php_definitions(child, source))
+                    method_name = self._safe_decode(source[name_node.start_byte:name_node.end_byte])
+                    # Add both qualified and unqualified for flexible matching
+                    if class_name:
+                        names.add(f"{class_name}.{method_name}")  # Qualified
+                    names.add(method_name)  # Unqualified for $this->method() calls
+            else:
+                # Recurse into other nodes (namespace bodies, etc.)
+                names.update(self._collect_php_definitions(child, source, class_name))
         return names
 
     def _extract_php_nodes(self, node, source: bytes, module_info: ModuleInfo, defined_names: set[str] | None = None):
@@ -3251,7 +3274,7 @@ class HybridExtractor:
                 func = self._extract_php_function(child, source)
                 if func:
                     module_info.functions.append(func)
-                    self._extract_php_calls(child, func.name, source, module_info.call_graph, defined_names)
+                    self._extract_php_calls(child, func.name, source, module_info.call_graph, defined_names, "")
 
             # Namespace definitions - recurse into them
             elif node_type == "namespace_definition":
@@ -3279,7 +3302,7 @@ class HybridExtractor:
         return ImportInfo(
             module=module,
             names=[],
-            is_from=True,
+            is_from=False,  # Use is_from=False to render as "import X" not "from X import "
             line_number=node.start_point[0] + 1,
         )
 
@@ -3309,8 +3332,8 @@ class HybridExtractor:
                         method = self._extract_php_method(body_child, source)
                         if method:
                             methods.append(method)
-                            # Extract call graph from method body
-                            self._extract_php_calls(body_child, f"{name}.{method.name}", source, call_graph, defined_names)
+                            # Extract call graph from method body (pass class name for $this-> resolution)
+                            self._extract_php_calls(body_child, f"{name}.{method.name}", source, call_graph, defined_names, name)
 
         if not name:
             return None
@@ -3370,7 +3393,7 @@ class HybridExtractor:
                         method = self._extract_php_method(body_child, source)
                         if method:
                             methods.append(method)
-                            self._extract_php_calls(body_child, f"{name}.{method.name}", source, call_graph, defined_names)
+                            self._extract_php_calls(body_child, f"{name}.{method.name}", source, call_graph, defined_names, name)
 
         if not name:
             return None
@@ -3449,8 +3472,12 @@ class HybridExtractor:
                 params.append(param_text)
         return params
 
-    def _extract_php_calls(self, node, caller_name: str, source: bytes, call_graph: CallGraphInfo, defined_names: set[str]):
-        """Extract function/method calls from a PHP function/method body."""
+    def _extract_php_calls(self, node, caller_name: str, source: bytes, call_graph: CallGraphInfo, defined_names: set[str], current_class: str = ""):
+        """Extract function/method calls from a PHP function/method body.
+
+        Args:
+            current_class: The class context for resolving $this->method() calls
+        """
         for child in node.children:
             if child.type == "function_call_expression":
                 callee = self._get_php_call_name(child, source)
@@ -3458,10 +3485,16 @@ class HybridExtractor:
                     call_graph.add_call(caller_name, callee)
             elif child.type == "member_call_expression":
                 callee = self._get_php_method_call_name(child, source)
-                if callee and callee in defined_names:
-                    call_graph.add_call(caller_name, callee)
+                if callee:
+                    # Try qualified name first (for $this->method() within same class)
+                    qualified_callee = f"{current_class}.{callee}" if current_class else callee
+                    if qualified_callee in defined_names:
+                        call_graph.add_call(caller_name, qualified_callee)
+                    elif callee in defined_names:
+                        # Fallback to unqualified (cross-class or standalone)
+                        call_graph.add_call(caller_name, callee)
             # Recurse into all children
-            self._extract_php_calls(child, caller_name, source, call_graph, defined_names)
+            self._extract_php_calls(child, caller_name, source, call_graph, defined_names, current_class)
 
     def _get_php_call_name(self, node, source: bytes) -> str | None:
         """Get the name of a called function from a function_call_expression node."""
@@ -3540,6 +3573,7 @@ def extract_directory(
         extensions = (
             HybridExtractor.PYTHON_EXTENSIONS |
             HybridExtractor.TREE_SITTER_EXTENSIONS |
+            HybridExtractor.PHP_EXTENSIONS |
             {".go", ".rs", ".rb", ".java", ".kt", ".c", ".cpp", ".h", ".hpp", ".cs", ".swift", ".scala", ".sc"}
         )
 
