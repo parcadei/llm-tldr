@@ -1607,10 +1607,18 @@ def get_code_structure(
                         methods.append(method_name)  # Plain method name
                         functions.append(method_name)  # Also in functions for discoverability
 
+            # Build classes with their methods for semantic indexing
+            classes_with_methods = []
+            for cls in info_dict.get("classes", []):
+                classes_with_methods.append({
+                    "name": cls.get("name", ""),
+                    "methods": [m.get("name", "") for m in cls.get("methods", [])],
+                })
+
             file_entry = {
                 "path": str(file_path.relative_to(root)),
                 "functions": functions,  # Includes both functions and methods
-                "classes": [c["name"] for c in info_dict.get("classes", [])],
+                "classes": classes_with_methods,  # Full class info with methods
                 "methods": methods,  # Methods only (for filtering)
                 "imports": info_dict.get("imports", []),
             }

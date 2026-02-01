@@ -157,6 +157,14 @@ try:
 except ImportError:
     pass
 
+TREE_SITTER_PHP_AVAILABLE = False
+try:
+    from tree_sitter import Language, Parser
+    import tree_sitter_php
+    TREE_SITTER_PHP_AVAILABLE = True
+except ImportError:
+    pass
+
 
 class HybridExtractor:
     """
@@ -184,6 +192,7 @@ class HybridExtractor:
     LUA_EXTENSIONS = {".lua"}
     LUAU_EXTENSIONS = {".luau"}
     ELIXIR_EXTENSIONS = {".ex", ".exs"}
+    PHP_EXTENSIONS = {".php"}
 
     def __init__(self):
         self._pygments_extractor = SignatureExtractor()
@@ -341,6 +350,14 @@ class HybridExtractor:
                 if result:
                     return result
             logger.debug(f"Tree-sitter-elixir not available or failed, using Pygments for {suffix}")
+
+        # PHP - use tree-sitter-php if available
+        if suffix in self.PHP_EXTENSIONS:
+            if TREE_SITTER_PHP_AVAILABLE:
+                result = self._try_tree_sitter(self._extract_php, file_path, "php")
+                if result:
+                    return result
+            logger.debug(f"Tree-sitter-php not available or failed, using Pygments for {suffix}")
 
         # Fallback to Pygments
         return self._extract_pygments(file_path)
@@ -3150,6 +3167,315 @@ class HybridExtractor:
             docstring=None,
             line_number=node.start_point[0] + 1,
         )
+
+    # ========== PHP Extractor ==========
+
+    def _extract_php(self, file_path: Path) -> ModuleInfo:
+        """Extract using tree-sitter for PHP."""
+        with open(file_path, "rb") as f:
+            source = f.read()
+
+        parser = self._get_php_parser()
+        tree = self._safe_parse(parser, source, file_path, "php")
+
+        module_info = ModuleInfo(
+            file_path=str(file_path),
+            language="php",
+            docstring=None,
+        )
+
+        # Collect all defined method/function names for call graph filtering
+        defined_names = self._collect_php_definitions(tree.root_node, source)
+
+        self._extract_php_nodes(tree.root_node, source, module_info, defined_names)
+        return module_info
+
+    def _get_php_parser(self) -> Any:
+        """Get or create PHP tree-sitter parser."""
+        if "php" not in self._ts_parsers:
+            parser = Parser()
+            parser.language = Language(tree_sitter_php.language_php())
+            self._ts_parsers["php"] = parser
+        return self._ts_parsers["php"]
+
+    def _collect_php_definitions(self, node, source: bytes) -> set[str]:
+        """Collect all defined function/method names in PHP code."""
+        names: set[str] = set()
+        for child in node.children:
+            if child.type == "function_definition":
+                name_node = child.child_by_field_name("name")
+                if name_node:
+                    names.add(self._safe_decode(source[name_node.start_byte:name_node.end_byte]))
+            elif child.type == "method_declaration":
+                name_node = child.child_by_field_name("name")
+                if name_node:
+                    names.add(self._safe_decode(source[name_node.start_byte:name_node.end_byte]))
+            # Recurse into class bodies, namespace bodies etc
+            names.update(self._collect_php_definitions(child, source))
+        return names
+
+    def _extract_php_nodes(self, node, source: bytes, module_info: ModuleInfo, defined_names: set[str] | None = None):
+        """Recursively extract from PHP tree-sitter nodes."""
+        if defined_names is None:
+            defined_names = set()
+
+        for child in node.children:
+            node_type = child.type
+
+            # Namespace use declarations (imports)
+            if node_type == "namespace_use_declaration":
+                import_info = self._extract_php_use(child, source)
+                if import_info:
+                    module_info.imports.append(import_info)
+
+            # Class declarations
+            elif node_type == "class_declaration":
+                cls = self._extract_php_class(child, source, defined_names, module_info.call_graph)
+                if cls:
+                    module_info.classes.append(cls)
+
+            # Interface declarations
+            elif node_type == "interface_declaration":
+                cls = self._extract_php_interface(child, source)
+                if cls:
+                    module_info.classes.append(cls)
+
+            # Trait declarations
+            elif node_type == "trait_declaration":
+                cls = self._extract_php_trait(child, source, defined_names, module_info.call_graph)
+                if cls:
+                    module_info.classes.append(cls)
+
+            # Standalone function definitions
+            elif node_type == "function_definition":
+                func = self._extract_php_function(child, source)
+                if func:
+                    module_info.functions.append(func)
+                    self._extract_php_calls(child, func.name, source, module_info.call_graph, defined_names)
+
+            # Namespace definitions - recurse into them
+            elif node_type == "namespace_definition":
+                body = child.child_by_field_name("body")
+                if body:
+                    self._extract_php_nodes(body, source, module_info, defined_names)
+
+            # Program node - recurse
+            elif node_type == "program":
+                self._extract_php_nodes(child, source, module_info, defined_names)
+
+            # Recurse into other container nodes
+            elif node_type in ("compound_statement", "declaration_list"):
+                self._extract_php_nodes(child, source, module_info, defined_names)
+
+    def _extract_php_use(self, node, source: bytes) -> ImportInfo | None:
+        """Extract PHP use statement."""
+        # Get the full use statement text
+        use_text = self._safe_decode(source[node.start_byte:node.end_byte])
+        # Parse out the module name (strip 'use ', trailing ';', and any alias)
+        module = use_text.replace("use ", "").rstrip(";").strip()
+        # Handle aliases (use Foo\Bar as Baz)
+        if " as " in module:
+            module = module.split(" as ")[0].strip()
+        return ImportInfo(
+            module=module,
+            names=[],
+            is_from=True,
+            line_number=node.start_point[0] + 1,
+        )
+
+    def _extract_php_class(self, node, source: bytes, defined_names: set[str], call_graph: CallGraphInfo) -> ClassInfo | None:
+        """Extract a PHP class declaration."""
+        name = ""
+        methods = []
+        bases = []
+
+        for child in node.children:
+            if child.type == "name":
+                name = self._safe_decode(source[child.start_byte:child.end_byte])
+            elif child.type == "base_clause":
+                # Extract extends clause
+                for c in child.children:
+                    if c.type == "name" or c.type == "qualified_name":
+                        bases.append(self._safe_decode(source[c.start_byte:c.end_byte]))
+            elif child.type == "class_interface_clause":
+                # Extract implements clause
+                for c in child.children:
+                    if c.type == "name" or c.type == "qualified_name":
+                        bases.append(self._safe_decode(source[c.start_byte:c.end_byte]))
+            elif child.type == "declaration_list":
+                # Extract methods from class body
+                for body_child in child.children:
+                    if body_child.type == "method_declaration":
+                        method = self._extract_php_method(body_child, source)
+                        if method:
+                            methods.append(method)
+                            # Extract call graph from method body
+                            self._extract_php_calls(body_child, f"{name}.{method.name}", source, call_graph, defined_names)
+
+        if not name:
+            return None
+
+        return ClassInfo(
+            name=name,
+            methods=methods,
+            bases=bases,
+            docstring=None,
+            line_number=node.start_point[0] + 1,
+            kind="class",
+        )
+
+    def _extract_php_interface(self, node, source: bytes) -> ClassInfo | None:
+        """Extract a PHP interface declaration."""
+        name = ""
+        methods = []
+        bases = []
+
+        for child in node.children:
+            if child.type == "name":
+                name = self._safe_decode(source[child.start_byte:child.end_byte])
+            elif child.type == "base_clause":
+                for c in child.children:
+                    if c.type == "name" or c.type == "qualified_name":
+                        bases.append(self._safe_decode(source[c.start_byte:c.end_byte]))
+            elif child.type == "declaration_list":
+                for body_child in child.children:
+                    if body_child.type == "method_declaration":
+                        method = self._extract_php_method(body_child, source)
+                        if method:
+                            methods.append(method)
+
+        if not name:
+            return None
+
+        return ClassInfo(
+            name=name,
+            methods=methods,
+            bases=bases,
+            docstring=None,
+            line_number=node.start_point[0] + 1,
+            kind="interface",
+        )
+
+    def _extract_php_trait(self, node, source: bytes, defined_names: set[str], call_graph: CallGraphInfo) -> ClassInfo | None:
+        """Extract a PHP trait declaration."""
+        name = ""
+        methods = []
+
+        for child in node.children:
+            if child.type == "name":
+                name = self._safe_decode(source[child.start_byte:child.end_byte])
+            elif child.type == "declaration_list":
+                for body_child in child.children:
+                    if body_child.type == "method_declaration":
+                        method = self._extract_php_method(body_child, source)
+                        if method:
+                            methods.append(method)
+                            self._extract_php_calls(body_child, f"{name}.{method.name}", source, call_graph, defined_names)
+
+        if not name:
+            return None
+
+        return ClassInfo(
+            name=name,
+            methods=methods,
+            bases=[],
+            docstring=None,
+            line_number=node.start_point[0] + 1,
+            kind="trait",
+        )
+
+    def _extract_php_method(self, node, source: bytes) -> FunctionInfo | None:
+        """Extract a PHP method declaration."""
+        name = ""
+        params = []
+        return_type = None
+        is_async = False
+
+        for child in node.children:
+            if child.type == "name":
+                name = self._safe_decode(source[child.start_byte:child.end_byte])
+            elif child.type == "formal_parameters":
+                params = self._extract_php_params(child, source)
+            elif child.type in ("primitive_type", "named_type", "optional_type", "union_type", "intersection_type", "nullable_type"):
+                return_type = self._safe_decode(source[child.start_byte:child.end_byte])
+
+        if not name:
+            return None
+
+        return FunctionInfo(
+            name=name,
+            params=params,
+            return_type=return_type,
+            docstring=None,
+            is_method=True,
+            is_async=is_async,
+            line_number=node.start_point[0] + 1,
+            language="php",
+        )
+
+    def _extract_php_function(self, node, source: bytes) -> FunctionInfo | None:
+        """Extract a PHP function definition."""
+        name = ""
+        params = []
+        return_type = None
+
+        for child in node.children:
+            if child.type == "name":
+                name = self._safe_decode(source[child.start_byte:child.end_byte])
+            elif child.type == "formal_parameters":
+                params = self._extract_php_params(child, source)
+            elif child.type in ("primitive_type", "named_type", "optional_type", "union_type", "intersection_type", "nullable_type"):
+                return_type = self._safe_decode(source[child.start_byte:child.end_byte])
+
+        if not name:
+            return None
+
+        return FunctionInfo(
+            name=name,
+            params=params,
+            return_type=return_type,
+            docstring=None,
+            is_method=False,
+            line_number=node.start_point[0] + 1,
+            language="php",
+        )
+
+    def _extract_php_params(self, node, source: bytes) -> list[str]:
+        """Extract PHP function/method parameters."""
+        params = []
+        for child in node.children:
+            if child.type in ("simple_parameter", "variadic_parameter", "property_promotion_parameter"):
+                param_text = self._safe_decode(source[child.start_byte:child.end_byte])
+                params.append(param_text)
+        return params
+
+    def _extract_php_calls(self, node, caller_name: str, source: bytes, call_graph: CallGraphInfo, defined_names: set[str]):
+        """Extract function/method calls from a PHP function/method body."""
+        for child in node.children:
+            if child.type == "function_call_expression":
+                callee = self._get_php_call_name(child, source)
+                if callee and callee in defined_names:
+                    call_graph.add_call(caller_name, callee)
+            elif child.type == "member_call_expression":
+                callee = self._get_php_method_call_name(child, source)
+                if callee and callee in defined_names:
+                    call_graph.add_call(caller_name, callee)
+            # Recurse into all children
+            self._extract_php_calls(child, caller_name, source, call_graph, defined_names)
+
+    def _get_php_call_name(self, node, source: bytes) -> str | None:
+        """Get the name of a called function from a function_call_expression node."""
+        func_node = node.child_by_field_name("function")
+        if func_node and func_node.type == "name":
+            return self._safe_decode(source[func_node.start_byte:func_node.end_byte])
+        return None
+
+    def _get_php_method_call_name(self, node, source: bytes) -> str | None:
+        """Get the name of a called method from a member_call_expression node."""
+        name_node = node.child_by_field_name("name")
+        if name_node:
+            return self._safe_decode(source[name_node.start_byte:name_node.end_byte])
+        return None
 
     def _parse_signatures(self, text: str) -> list[str]:
         """Parse Pygments signature output."""
