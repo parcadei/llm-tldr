@@ -3483,24 +3483,27 @@ class HybridExtractor:
                 callee = self._get_php_call_name(child, source)
                 if callee and callee in defined_names:
                     call_graph.add_call(caller_name, callee)
-            elif child.type == "member_call_expression":
+            elif child.type in ("member_call_expression", "nullsafe_member_call_expression"):
+                # Handle $this->method() and $this?->method() only
+                # Skip $variable->method() where variable is not $this (can't determine class)
                 callee = self._get_php_method_call_name(child, source)
                 if callee:
-                    # Only qualify when receiver is $this (not $this->user->method())
+                    # Check if receiver is $this using source bytes
                     obj = child.child_by_field_name("object")
-                    obj_text = self._safe_decode(source[obj.start_byte:obj.end_byte]) if obj else ""
-                    is_this = obj_text == "$this"
+                    is_this = self._is_php_this_variable(obj, source)
 
                     if is_this and current_class:
-                        # $this->method() - try qualified name first
+                        # $this->method() - qualify with current class
                         qualified_callee = f"{current_class}.{callee}"
                         if qualified_callee in defined_names:
                             call_graph.add_call(caller_name, qualified_callee)
                         elif callee in defined_names:
                             call_graph.add_call(caller_name, callee)
-                    elif callee in defined_names:
-                        # External call or no class context
-                        call_graph.add_call(caller_name, callee)
+                    # Note: $variable->method() where variable != $this is intentionally skipped
+                    # because we can't determine the class and don't want false positives
+            elif child.type == "scoped_call_expression":
+                # Handle static calls: self::method(), parent::method(), static::method(), Foo::bar()
+                callee = self._get_php_scoped_call(child, source, current_class, defined_names, call_graph, caller_name)
             # Recurse into all children
             self._extract_php_calls(child, caller_name, source, call_graph, defined_names, current_class)
 
@@ -3517,6 +3520,59 @@ class HybridExtractor:
         if name_node:
             return self._safe_decode(source[name_node.start_byte:name_node.end_byte])
         return None
+
+    def _is_php_this_variable(self, node, source: bytes) -> bool:
+        """Check if a node is the $this variable using source bytes (not node.text for compatibility)."""
+        if node is None:
+            return False
+        # Direct variable_name node - check if it's $this
+        if node.type == "variable_name":
+            node_text = self._safe_decode(source[node.start_byte:node.end_byte])
+            return node_text == "$this"
+        # Parenthesized expression: ($this)->method()
+        if node.type == "parenthesized_expression":
+            for child in node.children:
+                if self._is_php_this_variable(child, source):
+                    return True
+        return False
+
+    def _get_php_scoped_call(self, node, source: bytes, current_class: str, defined_names: set[str], call_graph: CallGraphInfo, caller_name: str):
+        """Handle scoped call expressions: self::method(), static::method(), Class::method().
+
+        Note: parent:: calls are skipped because we don't track class inheritance.
+        """
+        scope_node = node.child_by_field_name("scope")
+        name_node = node.child_by_field_name("name")
+
+        if not name_node:
+            return
+
+        method_name = self._safe_decode(source[name_node.start_byte:name_node.end_byte])
+        if not method_name:
+            return
+
+        # Determine the scope class
+        scope_class = ""
+        if scope_node:
+            scope_text = self._safe_decode(source[scope_node.start_byte:scope_node.end_byte])
+            if scope_text == "parent":
+                # Skip parent:: calls - we don't track inheritance so can't resolve correctly
+                return
+            elif scope_text in ("self", "static"):
+                # Resolve to current class
+                scope_class = current_class
+            else:
+                # Explicit class name like Foo::bar()
+                scope_class = scope_text
+
+        # Only record if we have a valid scope class (avoid false positives)
+        if scope_class:
+            qualified_callee = f"{scope_class}.{method_name}"
+            if qualified_callee in defined_names:
+                call_graph.add_call(caller_name, qualified_callee)
+            elif method_name in defined_names:
+                # Fallback for external class calls where class isn't in defined_names
+                call_graph.add_call(caller_name, method_name)
 
     def _parse_signatures(self, text: str) -> list[str]:
         """Parse Pygments signature output."""

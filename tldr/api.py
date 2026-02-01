@@ -1617,6 +1617,7 @@ def get_code_structure(
                 if cls_name:
                     classes_with_methods.append({
                         "name": cls_name,
+                        "kind": cls.get("kind", "class"),  # class/interface/trait
                         "methods": [m.get("name") for m in cls.get("methods", []) if m.get("name")],
                     })
 
