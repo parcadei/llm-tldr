@@ -20,7 +20,8 @@ def main() -> int:
     (tmp_path / "app.py").write_text(source)
 
     db = SalsaDB()
-    result = db.query(cached_context, db, str(tmp_path), "main", "python", 1)
+    # Call query function directly to avoid ambiguity about SalsaDB.query arg binding.
+    result = cached_context(db, str(tmp_path), "main", "python", 1)
 
     assert result["status"] == "ok"
     assert isinstance(result["result"], str)
