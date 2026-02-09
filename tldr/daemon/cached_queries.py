@@ -97,7 +97,7 @@ def cached_context(db: SalsaDB, project: str, entry: str, language: str, depth: 
     """Cached relevant context - memoized by SalsaDB."""
     from tldr.api import get_relevant_context
     result = get_relevant_context(project, entry, language=language, depth=depth)
-    return {"status": "ok", "result": result}
+    return {"status": "ok", "result": result.to_llm_string()}
 
 
 @salsa_query
