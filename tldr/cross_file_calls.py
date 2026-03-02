@@ -293,9 +293,12 @@ def scan_project(
     Returns:
         List of absolute paths to source files
     """
-    from .tldrignore import load_ignore_patterns, should_ignore
+    from .tldrignore import (
+        load_ignore_patterns, should_ignore,
+        batch_gitignored, is_git_repo, _has_negation_for_file,
+    )
 
-    root = Path(root)
+    root = Path(root).resolve()
     files = []
 
     # Load ignore patterns if respecting .tldrignore
@@ -340,27 +343,54 @@ def scan_project(
 
     for dirpath, dirnames, filenames in os.walk(root):
         # Skip ignored directories (modifying dirnames in-place prunes os.walk)
+        # use_gitignore=False avoids spawning a subprocess per directory;
+        # gitignore is checked in a single batch call after file collection
         if respect_ignore and ignore_spec:
             rel_dir = os.path.relpath(dirpath, root)
             # Check if current directory should be ignored
-            if rel_dir != '.' and should_ignore(rel_dir + '/', root, ignore_spec):
+            if rel_dir != '.' and should_ignore(
+                rel_dir + '/', root, ignore_spec, use_gitignore=False
+            ):
                 dirnames.clear()  # Don't descend into ignored directories
                 continue
             # Filter subdirectories
             dirnames[:] = [
                 d for d in dirnames
-                if not should_ignore(os.path.join(rel_dir, d) + '/', root, ignore_spec)
+                if not should_ignore(
+                    os.path.join(rel_dir, d) + '/', root, ignore_spec,
+                    use_gitignore=False,
+                )
             ]
 
         for filename in filenames:
             if any(filename.endswith(ext) for ext in extensions):
                 file_path = os.path.join(dirpath, filename)
-                # Check individual file against ignore patterns
+                # Check individual file against .tldrignore patterns only
                 if respect_ignore and ignore_spec:
                     rel_path = os.path.relpath(file_path, root)
-                    if should_ignore(rel_path, root, ignore_spec):
+                    if should_ignore(
+                        rel_path, root, ignore_spec, use_gitignore=False
+                    ):
                         continue
                 files.append(file_path)
+
+    # Batch-check gitignore in a single subprocess call (instead of per-file).
+    # Use batch_gitignored directly rather than filter_files, because
+    # filter_files' gitignore pass doesn't preserve .tldrignore negation (!)
+    # patterns — files explicitly un-ignored by .tldrignore must stay even
+    # when gitignored.
+    if respect_ignore and files and is_git_repo(str(root)):
+        gitignored = batch_gitignored([Path(f) for f in files], root)
+        if gitignored:
+            kept = []
+            for f in files:
+                rel = os.path.relpath(f, root)
+                if rel not in gitignored:
+                    kept.append(f)
+                elif ignore_spec and _has_negation_for_file(ignore_spec, rel):
+                    # .tldrignore negation overrides gitignore
+                    kept.append(f)
+            files = kept
 
     # Apply workspace config filtering if provided
     if workspace_config is not None:
@@ -1904,7 +1934,7 @@ def build_function_index(
     Returns:
         Dict mapping (module, func_name) tuples to relative file paths
     """
-    root = Path(root)
+    root = Path(root).resolve()
     index = {}
 
     for src_file in scan_project(root, language, workspace_config):
@@ -3287,7 +3317,7 @@ def build_project_call_graph(
     Returns:
         ProjectCallGraph with edges as (src_file, src_func, dst_file, dst_func)
     """
-    root = Path(root)
+    root = Path(root).resolve()
     graph = ProjectCallGraph()
 
     # Load workspace config if enabled
