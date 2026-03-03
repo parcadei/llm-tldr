@@ -298,16 +298,22 @@ For AI tools (Claude Desktop, Claude Code):
 }
 ```
 
-**Claude Code** - Add to `.claude/settings.json`:
+**Claude Code** - Add to `.mcp.json` in your project root:
 ```json
 {
   "mcpServers": {
     "tldr": {
+      "type": "stdio",
       "command": "tldr-mcp",
-      "args": ["--project", "."]
+      "args": ["--project", "/path/to/your/project"]
     }
   }
 }
+```
+
+Or use the CLI to register it automatically:
+```bash
+claude mcp add tldr -s project -- tldr-mcp --project /path/to/your/project
 ```
 
 ---
