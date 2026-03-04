@@ -65,6 +65,63 @@ def is_process_alive(pid: int) -> bool:
     return _is_process_running(pid)
 
 
+def cleanup_zombie_lock(project: Path) -> None:
+    """Clean up zombie lock files if the process is not alive.
+
+    Checks if the lock file exists but the process in the PID file is not
+    running. If so, removes the stale lock and PID files.
+
+    Args:
+        project: Project path to check for zombie locks
+    """
+    project = Path(project).resolve()
+    lock_path = _get_lock_path(project)
+    pid_path = _get_pid_path(project)
+
+    # No lock file - nothing to clean
+    if not lock_path.exists():
+        return
+
+    # Try to acquire lock to check if it's stale
+    lock_acquired = False
+    try:
+        with open(lock_path, "r+") as f:
+            try:
+                if sys.platform == "win32":
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                    lock_acquired = True
+                    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    lock_acquired = True
+                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                # Lock is held by another process - daemon is running
+                return
+    except OSError:
+        return
+
+    if not lock_acquired:
+        return
+
+    # Lock is free - check if it's a zombie
+    if pid_path.exists():
+        try:
+            pid = int(pid_path.read_text().strip())
+            if not is_process_alive(pid):
+                # Zombie! Remove both files
+                lock_path.unlink(missing_ok=True)
+                pid_path.unlink(missing_ok=True)
+                logger.info(f"Cleaned up zombie lock for project {project}")
+        except (ValueError, OSError):
+            # Invalid PID file - clean up
+            lock_path.unlink(missing_ok=True)
+            pid_path.unlink(missing_ok=True)
+    else:
+        # No PID file but lock exists - clean it up
+        lock_path.unlink(missing_ok=True)
+
+
 def _is_process_running(pid: int) -> bool:
     """Check if a process with given PID is running."""
     if sys.platform == "win32":
