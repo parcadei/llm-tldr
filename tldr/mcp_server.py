@@ -89,6 +89,11 @@ def _ensure_daemon(
     socket_path = _get_socket_path(project)
     lock_path = _get_lock_path(project)
 
+    # Clean up any zombie locks before acquiring our own lock
+    from tldr.daemon.startup import cleanup_zombie_lock
+
+    cleanup_zombie_lock(Path(project).resolve())
+
     # Acquire exclusive lock for startup coordination
     lock_path.touch(exist_ok=True)
     with open(lock_path, "w") as lock_file:
