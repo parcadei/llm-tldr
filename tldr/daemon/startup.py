@@ -51,14 +51,31 @@ def _get_socket_path(project: Path) -> Path:
     return Path(tmp_dir) / f"tldr-{hash_val}.sock"
 
 
+def is_process_alive(pid: int) -> bool:
+    """Check if a process with given PID is alive.
+
+    Args:
+        pid: Process ID to check
+
+    Returns:
+        True if process is alive, False otherwise
+    """
+    if pid <= 0:
+        return False
+    return _is_process_running(pid)
+
+
 def _is_process_running(pid: int) -> bool:
     """Check if a process with given PID is running."""
     if sys.platform == "win32":
         # Windows: use tasklist or ctypes
         try:
             import ctypes
+
             kernel32 = ctypes.windll.kernel32
-            handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            handle = kernel32.OpenProcess(
+                0x1000, False, pid
+            )  # PROCESS_QUERY_LIMITED_INFORMATION
             if handle:
                 kernel32.CloseHandle(handle)
                 return True
@@ -140,7 +157,6 @@ def _is_socket_connectable(project: Path, timeout: float = 1.0) -> bool:
         return True
     except (socket.error, OSError):
         return False
-
 
 
 def _is_daemon_alive(project: Path, retries: int = 3, delay: float = 0.1) -> bool:
@@ -270,6 +286,7 @@ def start_daemon(project_path: str | Path, foreground: bool = False):
             # Windows: Use subprocess to run in background
             # Release our lock - the subprocess will acquire its own
             import subprocess
+
             try:
                 msvcrt.locking(pidfile.fileno(), msvcrt.LK_UNLCK, 1)
             except Exception:
@@ -285,7 +302,7 @@ def start_daemon(project_path: str | Path, foreground: bool = False):
             try:
                 with open(lock_path, "w") as lock_file:
                     # Windows locking: try to acquire lock
-                    # msvcrt.locking raises OSError if locked when using LK_NBLCK, 
+                    # msvcrt.locking raises OSError if locked when using LK_NBLCK,
                     # or blocks 10s with LK_RLCK. We want to wait until acquired.
                     start_lock = time.time()
                     while True:
@@ -298,7 +315,7 @@ def start_daemon(project_path: str | Path, foreground: bool = False):
                                 print("Timeout waiting for daemon lock")
                                 return
                             time.sleep(0.1)
-                    
+
                     try:
                         # Re-check if daemon is alive (race condition handling)
                         if _is_daemon_alive(project):
@@ -314,9 +331,16 @@ def start_daemon(project_path: str | Path, foreground: bool = False):
                         startupinfo.wShowWindow = subprocess.SW_HIDE
 
                         proc = subprocess.Popen(
-                            [sys.executable, "-m", "tldr.daemon", str(project), "--foreground"],
+                            [
+                                sys.executable,
+                                "-m",
+                                "tldr.daemon",
+                                str(project),
+                                "--foreground",
+                            ],
                             startupinfo=startupinfo,
-                            creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NO_WINDOW,
+                            creationflags=subprocess.DETACHED_PROCESS
+                            | subprocess.CREATE_NO_WINDOW,
                             stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL,
                         )
@@ -327,7 +351,9 @@ def start_daemon(project_path: str | Path, foreground: bool = False):
                         connected = False
                         while time.time() - start_wait < 5.0:
                             try:
-                                with socket.create_connection((addr, port), timeout=0.5):
+                                with socket.create_connection(
+                                    (addr, port), timeout=0.5
+                                ):
                                     connected = True
                                     break
                             except (OSError, ConnectionRefusedError):
@@ -336,7 +362,9 @@ def start_daemon(project_path: str | Path, foreground: bool = False):
                         if connected:
                             print(f"Listening on {addr}:{port}")
                         else:
-                            logger.error("Daemon started but failed to accept connections")
+                            logger.error(
+                                "Daemon started but failed to accept connections"
+                            )
                             # Should we kill it? Maybe not strictly required but logging is good.
 
                     finally:
@@ -375,7 +403,9 @@ def start_daemon(project_path: str | Path, foreground: bool = False):
                 timeout = 10.0
                 socket_path = _get_socket_path(project)
                 while time.time() - start_time < timeout:
-                    if socket_path.exists() and _is_socket_connectable(project, timeout=0.5):
+                    if socket_path.exists() and _is_socket_connectable(
+                        project, timeout=0.5
+                    ):
                         print(f"Daemon started with PID {pid}")
                         print(f"Socket: {daemon.socket_path}")
                         return
@@ -442,7 +472,9 @@ def main():
 
     parser = argparse.ArgumentParser(description="TLDR Daemon")
     parser.add_argument("project", help="Project path")
-    parser.add_argument("--foreground", "-f", action="store_true", help="Run in foreground")
+    parser.add_argument(
+        "--foreground", "-f", action="store_true", help="Run in foreground"
+    )
     parser.add_argument("--stop", action="store_true", help="Stop the daemon")
     parser.add_argument("--status", action="store_true", help="Get daemon status")
 
