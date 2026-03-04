@@ -62,11 +62,11 @@ def _get_connection_info(project: str) -> tuple[str, int | None]:
 def _ping_daemon(project: str) -> bool:
     """Check if daemon is alive and responding."""
     addr, port = _get_connection_info(project)
-    
+
     # On Unix, check if socket file exists first
     if port is None and not Path(addr).exists():
         return False
-    
+
     try:
         result = _send_raw(project, {"cmd": "ping"})
         return result.get("status") == "ok"
@@ -74,7 +74,9 @@ def _ping_daemon(project: str) -> bool:
         return False
 
 
-def _ensure_daemon(project: str, timeout: float = 10.0) -> None:
+def _ensure_daemon(
+    project: str, timeout: float = 30.0 if os.name == "nt" else 10.0
+) -> None:
     """Ensure daemon is running, starting it if needed.
 
     Uses file locking to prevent race conditions when multiple agents
@@ -86,6 +88,11 @@ def _ensure_daemon(project: str, timeout: float = 10.0) -> None:
 
     socket_path = _get_socket_path(project)
     lock_path = _get_lock_path(project)
+
+    # Clean up any zombie locks before acquiring our own lock
+    from tldr.daemon.startup import cleanup_zombie_lock
+
+    cleanup_zombie_lock(Path(project).resolve())
 
     # Acquire exclusive lock for startup coordination
     lock_path.touch(exist_ok=True)
@@ -120,6 +127,7 @@ def _ensure_daemon(project: str, timeout: float = 10.0) -> None:
                 if not is_win:
                     # Unix: check if it's a socket
                     import stat
+
                     try:
                         if stat.S_ISSOCK(socket_path.stat().st_mode):
                             socket_path.unlink(missing_ok=True)
@@ -129,8 +137,27 @@ def _ensure_daemon(project: str, timeout: float = 10.0) -> None:
                 # we don't accidentally delete random files unless we are sure.
 
             # Start daemon
+            # Release lock BEFORE waiting - on Windows, holding a lock while
+            # spawning a child with start_new_session=True can cause the child
+            # to fail to start properly (lock inheritance issue)
+            if os.name == "nt":
+                try:
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+            else:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
             subprocess.Popen(
-                [sys.executable, "-m", "tldr.cli", "daemon", "start", "--project", project],
+                [
+                    sys.executable,
+                    "-m",
+                    "tldr.cli",
+                    "daemon",
+                    "start",
+                    "--project",
+                    project,
+                ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
@@ -140,6 +167,21 @@ def _ensure_daemon(project: str, timeout: float = 10.0) -> None:
             start = time.time()
             while time.time() - start < timeout:
                 if _ping_daemon(project):
+                    # Re-acquire lock briefly to prevent race condition
+                    if os.name == "nt":
+                        try:
+                            msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+                            msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+                        except OSError:
+                            pass
+                    else:
+                        try:
+                            fcntl.flock(
+                                lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB
+                            )
+                            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                        except OSError:
+                            pass
                     return
                 time.sleep(0.1)
 
@@ -154,21 +196,23 @@ def _ensure_daemon(project: str, timeout: float = 10.0) -> None:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
-def _send_raw(project: str, command: dict) -> dict:
+def _send_raw(project: str, command: dict, timeout: float = 0.1) -> dict:
     """Send command to daemon socket."""
     addr, port = _get_connection_info(project)
-    
+
     sock = None
     try:
         if port is not None:
             # TCP socket for Windows
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(timeout)
             sock.connect((addr, port))
         else:
             # Unix socket for Linux/macOS
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(timeout)
             sock.connect(addr)
-    
+
         sock.sendall(json.dumps(command).encode() + b"\n")
 
         # Read response
@@ -190,10 +234,16 @@ def _send_raw(project: str, command: dict) -> dict:
             sock.close()
 
 
-def _send_command(project: str, command: dict) -> dict:
+def _send_command(project: str, command: dict, retries: int = 2) -> dict:
     """Send command to daemon, auto-starting if needed."""
-    _ensure_daemon(project)
-    return _send_raw(project, command)
+    for attempt in range(retries):
+        try:
+            _ensure_daemon(project)
+            return _send_raw(project, command)
+        except RuntimeError:
+            if attempt == retries - 1:
+                raise
+            time.sleep(5)
 
 
 # === NAVIGATION TOOLS ===
@@ -265,9 +315,7 @@ def extract(file: str) -> dict:
 
 
 @mcp.tool()
-def context(
-    project: str, entry: str, depth: int = 2, language: str = "python"
-) -> str:
+def context(project: str, entry: str, depth: int = 2, language: str = "python") -> str:
     """Get token-efficient LLM context starting from an entry point.
 
     Follows call graph to specified depth, returning signatures and complexity
