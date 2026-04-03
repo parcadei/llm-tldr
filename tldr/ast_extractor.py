@@ -34,11 +34,15 @@ class FunctionInfo:
     is_async: bool = False
     decorators: list[str] = field(default_factory=list)
     line_number: int = 0
+    language: str = ""
 
     def signature(self) -> str:
         """Return full signature string."""
         async_prefix = "async " if self.is_async else ""
         params_str = ", ".join(self.params)
+        if self.language == "php":
+            ret = f": {self.return_type}" if self.return_type else ""
+            return f"{async_prefix}function {self.name}({params_str}){ret}"
         ret = f" -> {self.return_type}" if self.return_type else ""
         return f"{async_prefix}def {self.name}({params_str}){ret}"
 
@@ -52,11 +56,14 @@ class ClassInfo:
     methods: list[FunctionInfo] = field(default_factory=list)
     decorators: list[str] = field(default_factory=list)
     line_number: int = 0
+    type_keyword: str = "class"
+    parent_base: str | None = None
 
     def signature(self) -> str:
         """Return class definition signature."""
+        kw = self.type_keyword or "class"
         bases_str = ", ".join(self.bases) if self.bases else ""
-        return f"class {self.name}({bases_str})" if bases_str else f"class {self.name}"
+        return f"{kw} {self.name}({bases_str})" if bases_str else f"{kw} {self.name}"
 
 
 @dataclass
@@ -92,6 +99,28 @@ class CallGraphInfo:
             self.called_by[callee] = []
         if caller not in self.called_by[callee]:
             self.called_by[callee].append(caller)
+
+    def rename_prefix(self, old_prefix: str, new_prefix: str) -> None:
+        """Replace old_prefix with new_prefix in all call graph edge values."""
+        def _rewrite(lst: list[str]) -> list[str]:
+            return [
+                f"{new_prefix}{c[len(old_prefix):]}" if c.startswith(old_prefix) else c
+                for c in lst
+            ]
+        for d in (self.calls, self.called_by):
+            # Rewrite and deduplicate values in a single pass (preserving order)
+            for key in d:
+                d[key] = list(dict.fromkeys(_rewrite(d[key])))
+            # Rewrite dict keys that start with old_prefix
+            keys_to_rename = [k for k in d if k.startswith(old_prefix)]
+            for k in keys_to_rename:
+                new_key = f"{new_prefix}{k[len(old_prefix):]}"
+                old_val = d.pop(k)
+                if new_key in d:
+                    existing = set(d[new_key])
+                    d[new_key] = d[new_key] + [v for v in old_val if v not in existing]
+                else:
+                    d[new_key] = old_val
 
 
 @dataclass

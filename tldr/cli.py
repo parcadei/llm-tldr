@@ -561,7 +561,13 @@ Semantic Search:
         if lang_cache.exists():
             try:
                 data = json.loads(lang_cache.read_text())
-                return data.get("languages")
+                langs = data.get("languages")
+                if langs:
+                    # Re-sort with call-graph-supported languages first
+                    # to stay consistent with _detect_project_languages sort
+                    from tldr.cross_file_calls import CALL_GRAPH_LANGUAGES
+                    langs = sorted(langs, key=lambda l: (0 if l in CALL_GRAPH_LANGUAGES else 1, l))
+                return langs
             except (json.JSONDecodeError, OSError):
                 pass
         return None
@@ -602,16 +608,21 @@ Semantic Search:
 
             # Determine language(s) to analyze
             if args.lang == "auto":
-                # Use cached languages, or detect if no cache
-                cached = get_cached_languages(project_path)
-                if cached:
-                    languages = cached
+                # For single files, detect language from extension
+                if project_path.is_file():
+                    detected = detect_language_from_extension(str(project_path))
+                    languages = [detected]
                 else:
-                    from .semantic import _detect_project_languages
-                    respect_ignore = not getattr(args, 'no_ignore', False)
-                    languages = _detect_project_languages(project_path, respect_ignore=respect_ignore)
-                    if not languages:
-                        languages = ["python"]
+                    # Use cached languages, or detect if no cache
+                    cached = get_cached_languages(project_path)
+                    if cached:
+                        languages = cached
+                    else:
+                        from .semantic import _detect_project_languages
+                        respect_ignore = not getattr(args, 'no_ignore', False)
+                        languages = _detect_project_languages(project_path, respect_ignore=respect_ignore)
+                        if not languages:
+                            languages = ["python"]
             elif args.lang == "all":
                 # Detect all languages in project
                 from .semantic import _detect_project_languages
