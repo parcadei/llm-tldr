@@ -364,6 +364,11 @@ Semantic Search:
         choices=["python", "typescript", "javascript", "go", "rust", "java", "c", "cpp", "ruby", "php", "kotlin", "swift", "csharp", "scala", "lua", "luau", "elixir", "all"],
         help="Language (default: auto-detect all)",
     )
+    warm_p.add_argument(
+        "--no-semantic",
+        action="store_true",
+        help="Skip building the semantic index (call graph only)",
+    )
 
     # tldr semantic index <path> / tldr semantic search <query>
     semantic_p = subparsers.add_parser(
@@ -397,6 +402,11 @@ Semantic Search:
         "--model",
         default=None,
         help="Embedding model (uses index model if not specified)",
+    )
+    search_p.add_argument(
+        "--no-auto-build",
+        action="store_true",
+        help="Fail instead of auto-building the index on first use",
     )
 
     # tldr daemon start/stop/status/query
@@ -964,6 +974,31 @@ Semantic Search:
                 # Print stats
                 print(f"Total: Indexed {len(all_files)} files, found {len(unique_edges)} edges")
 
+                # Also build semantic index (matches README "Build all indexes" claim).
+                # Skippable for users who only need the call graph.
+                if not getattr(args, "no_semantic", False):
+                    try:
+                        from .semantic import build_semantic_index
+                        sem_lang = args.lang if args.lang != "all" else "all"
+                        count = build_semantic_index(
+                            str(project_path),
+                            lang=sem_lang,
+                            respect_ignore=respect_ignore,
+                        )
+                        print(f"Semantic index: {count} code units")
+                    except ImportError as e:
+                        print(
+                            f"Semantic index skipped (missing dependency: {e}). "
+                            "Install with `pip install llm-tldr[semantic]` or run "
+                            "`tldr warm --no-semantic` to silence this notice.",
+                            file=sys.stderr,
+                        )
+                    except Exception as e:
+                        print(f"Warning: semantic index build failed: {e}", file=sys.stderr)
+                        if os.environ.get("TLDR_DEBUG"):
+                            import traceback
+                            traceback.print_exc()
+
         elif args.command == "semantic":
             from .semantic import build_semantic_index, semantic_search
 
@@ -973,13 +1008,41 @@ Semantic Search:
                 print(f"Indexed {count} code units")
 
             elif args.action == "search":
-                results = semantic_search(
-                    args.path,
-                    args.query,
-                    k=args.k,
-                    expand_graph=args.expand,
-                    model=args.model,
-                )
+                from .semantic import SemanticIndexNotReady
+
+                respect_ignore = not getattr(args, 'no_ignore', False)
+
+                def _do_search():
+                    return semantic_search(
+                        args.path,
+                        args.query,
+                        k=args.k,
+                        expand_graph=args.expand,
+                        model=args.model,
+                    )
+
+                try:
+                    results = _do_search()
+                except SemanticIndexNotReady:
+                    if getattr(args, "no_auto_build", False):
+                        print(
+                            "Semantic index not found. Run `tldr semantic index` "
+                            "first, or re-run without --no-auto-build.",
+                            file=sys.stderr,
+                        )
+                        sys.exit(1)
+                    print(
+                        "Semantic index not found — building it now "
+                        "(one-time, may take a few minutes)...",
+                        file=sys.stderr,
+                    )
+                    build_semantic_index(
+                        args.path,
+                        lang=args.lang,
+                        model=args.model,
+                        respect_ignore=respect_ignore,
+                    )
+                    results = _do_search()
                 print(json.dumps(results, indent=2))
 
         elif args.command == "doctor":

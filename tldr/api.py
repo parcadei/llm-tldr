@@ -1351,6 +1351,9 @@ def get_file_tree(
     return scan_dir(root)
 
 
+MAX_SEARCH_LINE_CHARS = 500
+
+
 def search(
     pattern: str,
     root: str | Path,
@@ -1359,6 +1362,7 @@ def search(
     max_results: int = 100,
     max_files: int = 10000,
     ignore_spec=None,
+    max_line_chars: int = MAX_SEARCH_LINE_CHARS,
 ) -> list[dict]:
     """
     Search files for a regex pattern.
@@ -1371,6 +1375,10 @@ def search(
         max_results: Maximum matches to return (default 100, 0 = unlimited)
         max_files: Maximum files to scan (default 10000, 0 = unlimited)
         ignore_spec: Optional pathspec.PathSpec for gitignore-style patterns
+        max_line_chars: Per-match content cap (default 500, 0 = unlimited).
+            Long matched lines (e.g. minified bundles, lock files) are
+            truncated to this length with a `…` suffix so large searches
+            don't exceed daemon/MCP transport buffers.
 
     Returns:
         List of matches:
@@ -1438,17 +1446,26 @@ def search(
 
             for i, line in enumerate(lines, 1):
                 if compiled.search(line):
+                    content = line.strip()
+                    if max_line_chars > 0 and len(content) > max_line_chars:
+                        content = content[:max_line_chars] + "…"
                     match = {
                         "file": str(file_path.relative_to(root)),
                         "line": i,
-                        "content": line.strip(),
+                        "content": content,
                     }
 
                     # Add context if requested
                     if context_lines > 0:
                         start = max(0, i - 1 - context_lines)
                         end = min(len(lines), i + context_lines)
-                        match["context"] = lines[start:end]
+                        ctx = lines[start:end]
+                        if max_line_chars > 0:
+                            ctx = [
+                                (c if len(c) <= max_line_chars else c[:max_line_chars] + "…")
+                                for c in ctx
+                            ]
+                        match["context"] = ctx
 
                     results.append(match)
 

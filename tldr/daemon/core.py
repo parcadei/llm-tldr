@@ -469,7 +469,7 @@ class TLDRDaemon:
         if "call_graph" in self.indexes:
             return
 
-        call_graph_path = self.tldr_dir / "call_graph.json"
+        call_graph_path = self.tldr_dir / "cache" / "call_graph.json"
         if call_graph_path.exists():
             try:
                 self.indexes["call_graph"] = json.loads(call_graph_path.read_text())
@@ -631,7 +631,11 @@ class TLDRDaemon:
         action = command.get("action", "search")
 
         try:
-            from tldr.semantic import build_semantic_index, semantic_search
+            from tldr.semantic import (
+                SemanticIndexNotReady,
+                build_semantic_index,
+                semantic_search,
+            )
 
             if action == "index":
                 language = command.get("language", "python")
@@ -643,7 +647,14 @@ class TLDRDaemon:
                 if not query:
                     return {"status": "error", "message": "Missing required parameter: query"}
                 k = command.get("k", 10)
-                results = semantic_search(str(self.project), query, k=k)
+                try:
+                    results = semantic_search(str(self.project), query, k=k)
+                except SemanticIndexNotReady as e:
+                    return {
+                        "status": "error",
+                        "reason": "semantic_index_not_built",
+                        "message": str(e),
+                    }
                 return {"status": "ok", "results": results}
 
             else:

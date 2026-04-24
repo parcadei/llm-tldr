@@ -23,6 +23,16 @@ from typing import List, Optional, Tuple, Dict, Any
 
 logger = logging.getLogger("tldr.semantic")
 
+
+class SemanticIndexNotReady(FileNotFoundError):
+    """Raised when a semantic search is attempted before the index has been built.
+
+    Subclasses FileNotFoundError for backward compatibility with callers that
+    already catch FileNotFoundError. New callers should catch this specifically
+    to surface a clear "readiness" error rather than a generic IO failure.
+    """
+
+
 ALL_LANGUAGES = ["python", "typescript", "javascript", "go", "rust", "java", "c", "cpp", "ruby", "php", "kotlin", "swift", "csharp", "scala", "lua", "luau", "elixir"]
 
 # Lazy imports for heavy dependencies
@@ -1125,10 +1135,16 @@ def semantic_search(
 
     # Check index exists
     if not index_file.exists():
-        raise FileNotFoundError(f"Semantic index not found at {index_file}. Run build_semantic_index first.")
+        raise SemanticIndexNotReady(
+            f"Semantic index not found at {index_file}. "
+            f"Run `tldr warm {project_root}` or `tldr semantic index {project_root}` to build it."
+        )
 
     if not metadata_file.exists():
-        raise FileNotFoundError(f"Metadata not found at {metadata_file}. Run build_semantic_index first.")
+        raise SemanticIndexNotReady(
+            f"Metadata not found at {metadata_file}. "
+            f"Run `tldr warm {project_root}` or `tldr semantic index {project_root}` to build it."
+        )
 
     # Load index and metadata
     index = faiss.read_index(str(index_file))

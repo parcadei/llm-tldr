@@ -184,7 +184,25 @@ def _send_raw(project: str, command: dict) -> dict:
             except json.JSONDecodeError:
                 continue
 
-        return json.loads(b"".join(chunks))
+        payload = b"".join(chunks)
+        if not payload:
+            return {
+                "status": "error",
+                "reason": "daemon_empty_response",
+                "message": (
+                    "Daemon returned an empty response. The daemon may have "
+                    "crashed or closed the connection before responding. "
+                    "Try `tldr daemon restart` and re-run."
+                ),
+            }
+        try:
+            return json.loads(payload)
+        except json.JSONDecodeError as e:
+            return {
+                "status": "error",
+                "reason": "daemon_invalid_response",
+                "message": f"Daemon returned non-JSON response: {e}",
+            }
     finally:
         if sock:
             sock.close()
@@ -470,7 +488,11 @@ def semantic(project: str, query: str, k: int = 10) -> dict:
     """Semantic code search using embeddings.
 
     Searches over function/class summaries using vector similarity.
-    Auto-downloads embedding model and builds index on first use.
+
+    Requires the semantic index to be built first with `tldr warm <project>`
+    or `tldr semantic index <project>`. If the index is missing, this tool
+    returns a structured readiness error with `reason: semantic_index_not_built`
+    (rather than failing with a JSON parse error).
 
     Args:
         project: Project root directory
