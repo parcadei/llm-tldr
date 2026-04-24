@@ -255,8 +255,8 @@ The bug is obvious. Line 28 uses `user` without going through the null check pat
 ### Semantic
 | Command | What It Does |
 |---------|--------------|
-| `tldr warm <path>` | Build all indexes (including embeddings) |
-| `tldr semantic <query> [path]` | Natural language code search |
+| `tldr warm <path>` | Build call graph + semantic embeddings (use `--no-semantic` to skip embeddings) |
+| `tldr semantic search <query> --path <path>` | Natural language code search (auto-builds index on first use) |
 
 ### Diagnostics
 | Command | What It Does |
