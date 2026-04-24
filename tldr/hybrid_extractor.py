@@ -504,8 +504,11 @@ class HybridExtractor:
                         self._extract_ts_calls(child, func.name, source, module_info.call_graph, defined_names)
                 else:
                     # Anonymous function - try to get name from parent context
-                    # First try pair (object literal), then assignment (CommonJS exports)
-                    parent_name = self._get_pair_property_name(child, source)
+                    # Try variable_declarator (export const fn = () => {}),
+                    # then pair (object literal), then assignment (CommonJS exports)
+                    parent_name = self._get_variable_declarator_name(child, source)
+                    if not parent_name:
+                        parent_name = self._get_pair_property_name(child, source)
                     if not parent_name:
                         parent_name = self._get_assignment_name(child, source)
                     if parent_name:
@@ -564,6 +567,22 @@ class HybridExtractor:
                     call_graph.add_call(caller_name, callee)
             # Recurse into all children
             self._extract_ts_calls(child, caller_name, source, call_graph, defined_names)
+
+    def _get_variable_declarator_name(self, node, source: bytes) -> str | None:
+        """Get the identifier name when an arrow/function expression is the
+        value of a variable_declarator (e.g. `export const fn = () => {}`).
+
+        Only returns a name when the immediate parent is a variable_declarator
+        whose value is this node — avoids pulling names from unrelated ancestors
+        when the function is nested inside an object literal or call expression.
+        """
+        parent = node.parent
+        if parent is None or parent.type != "variable_declarator":
+            return None
+        for child in parent.children:
+            if child.type == "identifier":
+                return self._safe_decode(source[child.start_byte:child.end_byte])
+        return None
 
     def _get_pair_property_name(self, node, source: bytes) -> str | None:
         """Get property name from a pair node (for object literal method extraction).
